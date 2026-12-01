@@ -1,0 +1,119 @@
+import sqlite3
+import string
+import secrets
+from pathlib import Path
+from urllib.parse import urlparse
+
+from flask import Flask, abort, jsonify, redirect, render_template, request, url_for
+
+BASE_DIR = Path(__file__).resolve().parent
+DATABASE = BASE_DIR / "urls.db"
+CODE_LENGTH = 6
+
+app = Flask(__name__)
+
+
+def get_connection():
+    """Open a database connection and return rows by column name."""
+    connection = sqlite3.connect(DATABASE)
+    connection.row_factory = sqlite3.Row
+    return connection
+
+
+def init_db():
+    """Create the URL table the first time the application is started."""
+    with get_connection() as connection:
+        connection.execute(
+            """ CREATE TABLE IF NOT EXISTS urls ( id INTEGER PRIMARY KEY AUTOINCREMENT, short_code TEXT NOT NULL UNIQUE, original_url TEXT NOT NULL, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ) """
+        )
+
+
+def is_valid_url(value):
+    """Accept only complete HTTP or HTTPS URLs with a hostname."""
+    try:
+        parsed = urlparse(value.strip())
+        return parsed.scheme in ("http", "https") and bool(parsed.netloc)
+    except (TypeError, ValueError):
+        return False
+
+
+def make_short_code():
+    """Generate a random, URL-safe code and retry if it already exists."""
+    alphabet = string.ascii_letters + string.digits
+    while True:
+        code = "".join(secrets.choice(alphabet) for _ in range(CODE_LENGTH))
+        with get_connection() as connection:
+            existing = connection.execute(
+                "SELECT 1 FROM urls WHERE short_code = ?", (code,)
+            ).fetchone()
+        if existing is None:
+            return code
+
+
+def save_url(original_url):
+    """Store a URL and return its unique short code."""
+    for _ in range(10):
+        code = make_short_code()
+        try:
+            with get_connection() as connection:
+                connection.execute(
+                    "INSERT INTO urls (short_code, original_url) VALUES (?, ?)",
+                    (code, original_url),
+                )
+            return code
+        except sqlite3.IntegrityError:
+            # A very unlikely collision can happen between code generation
+            # and insertion, so simply generate another code.
+            continue
+    raise RuntimeError("Could not create a unique short code. Please try again.")
+
+
+@app.route("/", methods=["GET"])
+def home():
+    return render_template("index.html")
+
+
+@app.route("/api/shorten", methods=["POST"])
+def shorten_url():
+    data = request.get_json(silent=True) or request.form
+    original_url = (data.get("url") or "").strip()
+
+    if not original_url:
+        return jsonify({"error": "Please enter a URL."}), 400
+
+    if not is_valid_url(original_url):
+        return jsonify(
+            {"error": "Enter a valid URL beginning with http:// or https://."}
+        ), 400
+
+    try:
+        code = save_url(original_url)
+    except RuntimeError as error:
+        return jsonify({"error": str(error)}), 500
+
+    short_url = request.url_root.rstrip("/") + url_for("follow_short_url", code=code)
+    return jsonify({"short_code": code, "short_url": short_url}), 201
+
+
+@app.route("/<string:code>", methods=["GET"])
+def follow_short_url(code):
+    with get_connection() as connection:
+        record = connection.execute(
+            "SELECT original_url FROM urls WHERE short_code = ?", (code,)
+        ).fetchone()
+
+    if record is None:
+        abort(404)
+
+    return redirect(record["original_url"], code=302)
+
+
+@app.errorhandler(404)
+def not_found(_error):
+    if request.path.startswith("/api/"):
+        return jsonify({"error": "Short link not found."}), 404
+    return render_template("404.html"), 404
+
+if __name__ == "__main__":
+init_db()
+ app.run(debug=True
